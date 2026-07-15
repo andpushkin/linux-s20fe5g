@@ -1240,6 +1240,13 @@ config TOUCHSCREEN_ST1232
 	  To compile this driver as a module, choose M here: the
 	  module will be called st1232_ts.
 
+config TOUCHSCREEN_FTS5CU56A
+	tristate "STM FTS5CU56A (Samsung TSP) touchscreen"
+	depends on I2C
+	help
+	  Minimal driver for the STM FTS5CU56A touch controller with Samsung
+	  TSP firmware (Galaxy S20 FE / r8q).
+
 config TOUCHSCREEN_STMFTS
 	tristate "STMicroelectronics STMFTS touchscreen"
 	depends on I2C
