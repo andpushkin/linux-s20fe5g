@@ -105,8 +105,17 @@ static int max77705_i2c_probe(struct i2c_client *i2c)
 		return -ENODEV;
 
 	pmic_rev = pmic_rev_value & MAX77705_REVISION_MASK;
-	if (pmic_rev != MAX77705_PASS3)
+	/*
+	 * r8q (Galaxy S20 FE): this unit's MAX77705 reports PASS2 (rev 0x2),
+	 * but mainline only whitelisted PASS3. The charger/fuel-gauge register
+	 * layout is the same on PASS2 -- Samsung's downstream driver drives both
+	 * -- so accept PASS2 as well and just note it.
+	 */
+	if (pmic_rev != MAX77705_PASS3 && pmic_rev != MAX77705_PASS2)
 		return dev_err_probe(dev, -ENODEV, "Rev.0x%x is not tested\n", pmic_rev);
+	if (pmic_rev != MAX77705_PASS3)
+		dev_info(dev, "accepting untested MAX77705 rev 0x%x (PASS%d)\n",
+			 pmic_rev, pmic_rev);
 
 	/* Active Discharge Enable */
 	regmap_update_bits(max77705->regmap, MAX77705_PMIC_REG_MAINCTRL1, 1, 1);
