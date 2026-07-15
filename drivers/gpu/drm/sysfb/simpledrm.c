@@ -864,8 +864,16 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	/* Connector */
 
 	connector = &sdev->connector;
+	/*
+	 * r8q: advertise DSI rather than Unknown. On this device simpledrm scans
+	 * out a firmware-lit internal DSI panel; mutter's "is builtin panel"
+	 * test is purely connector-type based (eDP/LVDS/DSI/DPI), and only a
+	 * builtin panel gets an integrated touchscreen mapped to it (and thus
+	 * the output rotation transform applied to touch). Unknown left touch
+	 * un-rotated in landscape.
+	 */
 	ret = drm_connector_init(dev, connector, &simpledrm_connector_funcs,
-				 DRM_MODE_CONNECTOR_Unknown);
+				 DRM_MODE_CONNECTOR_DSI);
 	if (ret)
 		return ERR_PTR(ret);
 	drm_connector_helper_add(connector, &simpledrm_connector_helper_funcs);
