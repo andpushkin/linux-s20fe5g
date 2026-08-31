@@ -1402,7 +1402,7 @@ config TOUCHSCREEN_ZINITIX
 	depends on I2C
 	help
 	  Say Y here if you have a touchscreen using Zinitix bt541,
-	  or something similar enough.
+	  zt7650, or something similar enough.
 
 	  If unsure, say N.
 
