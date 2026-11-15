@@ -77,6 +77,20 @@ config TYPEC_RT1719
 	  If you choose to build this driver as a dynamically linked module, the
 	  module will be called rt1719.ko
 
+config TYPEC_MAX77705
+	tristate "Maxim MAX77705 USB Type-C / MUIC driver"
+	depends on I2C
+	depends on MFD_MAX77705 || COMPILE_TEST
+	select REGMAP_I2C
+	help
+	  Say Y or M here to support the USB Type-C / MUIC block of the
+	  Maxim MAX77705 PMIC (Samsung Galaxy S9, S20 FE and others). It
+	  routes the USB data lines to the application processor and sets
+	  the charger's input current limit from the detected BC1.2 type.
+
+	  If you choose to build this driver as a dynamically linked module,
+	  the module will be called max77705_usbc.ko.
+
 config TYPEC_HD3SS3220
 	tristate "TI HD3SS3220 Type-C DRP Port controller driver"
 	depends on I2C
