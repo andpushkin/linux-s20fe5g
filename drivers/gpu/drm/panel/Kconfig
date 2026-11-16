@@ -1008,6 +1008,19 @@ config DRM_PANEL_SAMSUNG_S6E3FC2X01
 
 	    Samsung AMS641RW (found in the OnePlus 6T smartphone)
 
+config DRM_PANEL_SAMSUNG_S6E3FC3
+	tristate "Samsung S6E3FC3 AMS646YD01 DSI command mode panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y or M here if you want to enable support for the Samsung
+	  AMS646YD01 1080x2400 AMOLED panel driven by an S6E3FC3 DDIC, found
+	  in the Samsung Galaxy S20 FE 5G (r8q). MIPI DSI command mode with
+	  DSC, 120 Hz, DCS brightness.
+
 config DRM_PANEL_SAMSUNG_S6E3HA2
 	tristate "Samsung S6E3HA2 DSI video mode panel"
 	depends on OF
