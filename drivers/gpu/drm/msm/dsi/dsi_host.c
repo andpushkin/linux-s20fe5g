@@ -2181,7 +2181,16 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+	/*
+	 * While the host is powered on, the link clocks already run at the rates
+	 * for the current mode. Setting them again is not a no-op: the requested
+	 * pixel clock is generally not exactly achievable, so clk_set_rate()
+	 * reprograms the DSI PLL for every single command. In command mode that
+	 * happens between frames and corrupts the next frame transfer (HS FIFO
+	 * underflow, DPU frame done timeouts, garbage on DSC panels).
+	 */
+	if (!msm_host->power_on)
+		cfg_hnd->ops->link_clk_set_rate(msm_host);
 	cfg_hnd->ops->link_clk_enable(msm_host);
 
 	/* TODO: vote for bus bandwidth */
