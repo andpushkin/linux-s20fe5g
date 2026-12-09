@@ -162,9 +162,7 @@ static bool power_supply_hwmon_is_writable(enum hwmon_sensor_types type,
 		return attr == hwmon_curr_max;
 	case hwmon_temp:
 		return attr == hwmon_temp_max ||
-		       attr == hwmon_temp_min ||
-		       attr == hwmon_temp_min_alarm ||
-		       attr == hwmon_temp_max_alarm;
+		       attr == hwmon_temp_min;
 	default:
 		return false;
 	}
@@ -233,6 +231,24 @@ power_supply_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	ret  = power_supply_get_property(psy, prop, &pspval);
 	if (ret)
 		return ret;
+
+	/*
+	 * hwmon *_alarm attributes are booleans, but the properties behind them
+	 * are the alert thresholds: report whether the temperature is past them.
+	 */
+	if (type == hwmon_temp &&
+	    (attr == hwmon_temp_min_alarm || attr == hwmon_temp_max_alarm)) {
+		union power_supply_propval temp;
+
+		ret = power_supply_get_property(psy, channel ?
+						POWER_SUPPLY_PROP_TEMP_AMBIENT :
+						POWER_SUPPLY_PROP_TEMP, &temp);
+		if (ret)
+			return ret;
+		*val = attr == hwmon_temp_min_alarm ? temp.intval <= pspval.intval :
+						      temp.intval >= pspval.intval;
+		return 0;
+	}
 
 	switch (type) {
 	/*

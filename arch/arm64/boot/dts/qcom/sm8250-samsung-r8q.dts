@@ -228,6 +228,13 @@
 		compatible = "maxim,max77705-battery";
 		reg = <0x36>;
 		maxim,rsns-microohm = <5000>;
+		/*
+		 * Battery health limits (tenths of a degree C). Without them the
+		 * driver uses INT_MIN/INT_MAX, which overflow in hwmon (temp1_min/
+		 * temp1_max read as EOVERFLOW in lm-sensors).
+		 */
+		maxim,cold-temp = <0>;
+		maxim,over-heat-temp = <500>;
 	};
 };
 
