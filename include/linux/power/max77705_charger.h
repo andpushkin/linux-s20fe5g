@@ -188,6 +188,14 @@ struct max77705_charger_data {
 	struct workqueue_struct *wqueue;
 	struct work_struct	chgin_work;
 	struct power_supply	*psy_chg;
+	/* charge limit (charge_control_{start,end}_threshold) */
+	struct delayed_work	limit_work;
+	struct mutex		limit_lock;
+	int			start_thr;
+	int			end_thr;
+	bool			limiting;	/* charging held off by the limit */
+	bool			draining;	/* input limited to drain down to it */
+	unsigned int		saved_chgin_lim;
 };
 
 #endif /* __MAX77705_CHARGER_H */

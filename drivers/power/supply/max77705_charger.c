@@ -38,6 +38,9 @@ static enum power_supply_property max77705_charger_props[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
@@ -388,6 +391,148 @@ static int max77705_get_float_voltage(struct max77705_charger_data *chg,
 	return 0;
 }
 
+/*
+ * Charge limit for a phone that stays plugged in.
+ *
+ * charge_control_end_threshold: at or above it charging stops; the buck stays on,
+ * so the phone runs from USB and the battery is left alone. Above it the input
+ * current is also cut to the minimum, so the battery helps power the phone and
+ * drains slowly down to the limit.
+ * charge_control_start_threshold: at or below it charging resumes
+ * (0 = resume as soon as the battery is under the end threshold).
+ * An end threshold of 100 turns the limit off. The battery is checked every minute.
+ */
+static int charge_start_threshold;
+module_param(charge_start_threshold, int, 0444);
+MODULE_PARM_DESC(charge_start_threshold, "initial charge_control_start_threshold in % (0 = end - 1)");
+static int charge_end_threshold = 100;
+module_param(charge_end_threshold, int, 0444);
+MODULE_PARM_DESC(charge_end_threshold, "initial charge_control_end_threshold in % (100 = no limit)");
+static char *battery = "max170xx_battery";
+module_param(battery, charp, 0444);
+MODULE_PARM_DESC(battery, "power_supply that reports the battery capacity");
+
+#define MAX77705_LIMIT_POLL	(60 * HZ)
+
+static int max77705_set_charging(struct max77705_charger_data *chg, bool on)
+{
+	return regmap_update_bits(chg->regmap, MAX77705_CHG_REG_CNFG_00,
+				  MAX77705_CHG_MASK | MAX77705_BUCK_MASK,
+				  (on ? MAX77705_CHG_MASK : 0) | MAX77705_BUCK_MASK);
+}
+
+static void max77705_drain(struct max77705_charger_data *chg, bool on)
+{
+	if (on && !chg->draining) {
+		regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &chg->saved_chgin_lim);
+		max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
+				     MAX77705_CURRENT_CHGIN_MIN, MAX77705_CURRENT_CHGIN_MAX,
+				     MAX77705_CURRENT_CHGIN_STEP, MAX77705_CURRENT_CHGIN_MIN);
+		chg->draining = true;
+	} else if (!on && chg->draining) {
+		regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], chg->saved_chgin_lim);
+		chg->draining = false;
+	}
+}
+
+static void max77705_limit_work(struct work_struct *work)
+{
+	struct max77705_charger_data *chg =
+		container_of(to_delayed_work(work), struct max77705_charger_data, limit_work);
+	union power_supply_propval cap;
+	struct power_supply *bat;
+	int start, ret;
+
+	mutex_lock(&chg->limit_lock);
+	if (chg->end_thr >= 100) {
+		if (chg->limiting || chg->draining) {
+			max77705_drain(chg, false);
+			max77705_set_charging(chg, true);
+			chg->limiting = false;
+			dev_info(chg->dev, "charge limit off\n");
+		}
+		goto unlock;		/* nothing to watch */
+	}
+
+	bat = power_supply_get_by_name(battery);
+	if (!bat)
+		goto resched;
+	ret = power_supply_get_property(bat, POWER_SUPPLY_PROP_CAPACITY, &cap);
+	power_supply_put(bat);
+	if (ret)
+		goto resched;
+
+	start = chg->start_thr ? chg->start_thr : chg->end_thr - 1;
+	if (cap.intval >= chg->end_thr) {
+		if (!chg->limiting)
+			dev_info(chg->dev, "battery %d%%: charging stopped (limit %d%%)\n",
+				 cap.intval, chg->end_thr);
+		max77705_set_charging(chg, false);	/* re-asserted every poll */
+		max77705_drain(chg, cap.intval > chg->end_thr);
+		chg->limiting = true;
+	} else {
+		max77705_drain(chg, false);
+		if (chg->limiting && cap.intval <= start) {
+			max77705_set_charging(chg, true);
+			chg->limiting = false;
+			dev_info(chg->dev, "battery %d%%: charging resumed\n", cap.intval);
+		}
+	}
+resched:
+	queue_delayed_work(system_percpu_wq, &chg->limit_work, MAX77705_LIMIT_POLL);
+unlock:
+	mutex_unlock(&chg->limit_lock);
+}
+
+static void max77705_limit_kick(struct max77705_charger_data *chg)
+{
+	mod_delayed_work(system_percpu_wq, &chg->limit_work, 0);
+}
+
+static void max77705_limit_release(void *data)
+{
+	struct max77705_charger_data *chg = data;
+
+	if (chg->limiting || chg->draining) {
+		max77705_drain(chg, false);
+		max77705_set_charging(chg, true);
+		chg->limiting = false;
+	}
+}
+
+static int max77705_limit_init(struct max77705_charger_data *chg)
+{
+	int ret;
+
+	ret = devm_mutex_init(chg->dev, &chg->limit_lock);
+	if (ret)
+		return ret;
+	chg->end_thr = clamp(charge_end_threshold, 1, 100);
+	chg->start_thr = clamp(charge_start_threshold, 0,
+			       chg->end_thr < 100 ? chg->end_thr - 1 : 100);
+	ret = devm_add_action_or_reset(chg->dev, max77705_limit_release, chg);
+	if (ret)
+		return ret;
+	ret = devm_delayed_work_autocancel(chg->dev, &chg->limit_work, max77705_limit_work);
+	if (ret)
+		return ret;
+	queue_delayed_work(system_percpu_wq, &chg->limit_work, 5 * HZ);
+	return 0;
+}
+
+static int max77705_get_charge_behaviour(struct max77705_charger_data *chg, int *val)
+{
+	unsigned int mode;
+	int ret;
+
+	ret = regmap_read(chg->regmap, MAX77705_CHG_REG_CNFG_00, &mode);
+	if (ret)
+		return ret;
+	*val = (mode & MAX77705_CHG_MASK) ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
+					    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+	return 0;
+}
+
 static int max77705_chg_get_property(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -412,6 +557,14 @@ static int max77705_chg_get_property(struct power_supply *psy,
 		return max77705_get_charge_current(chg, &val->intval);
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		return max77705_get_float_voltage(chg, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return max77705_get_charge_behaviour(chg, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = chg->start_thr;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = chg->end_thr;
+		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		val->intval = chg->bat_info->voltage_max_design_uv;
 		break;
@@ -443,11 +596,49 @@ static int max77705_set_property(struct power_supply *psy,
 					   val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		err = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
-					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHGIN_MAX,
-					   MAX77705_CURRENT_CHGIN_STEP,
-					   val->intval);
+		mutex_lock(&chg->limit_lock);
+		if (chg->draining)	/* applied when draining ends */
+			chg->saved_chgin_lim = clamp_val(val->intval, MAX77705_CURRENT_CHGIN_MIN,
+							 MAX77705_CURRENT_CHGIN_MAX) /
+					       MAX77705_CURRENT_CHGIN_STEP;
+		else
+			err = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
+						   MAX77705_CURRENT_CHGIN_MIN,
+						   MAX77705_CURRENT_CHGIN_MAX,
+						   MAX77705_CURRENT_CHGIN_STEP,
+						   val->intval);
+		mutex_unlock(&chg->limit_lock);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		/* manual override; an active charge limit takes over at its next check */
+		if (val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)
+			err = max77705_set_charging(chg, true);
+		else if (val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+			err = max77705_set_charging(chg, false);
+		else
+			err = -EINVAL;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		if (val->intval < 0 || val->intval > 100)
+			return -EINVAL;
+		mutex_lock(&chg->limit_lock);
+		if (chg->end_thr < 100 && val->intval >= chg->end_thr)
+			err = -EINVAL;
+		else
+			chg->start_thr = val->intval;
+		mutex_unlock(&chg->limit_lock);
+		if (!err)
+			max77705_limit_kick(chg);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (val->intval < 1 || val->intval > 100)
+			return -EINVAL;
+		mutex_lock(&chg->limit_lock);
+		chg->end_thr = val->intval;
+		if (chg->end_thr < 100 && chg->start_thr >= chg->end_thr)
+			chg->start_thr = max(chg->end_thr - 5, 0);
+		mutex_unlock(&chg->limit_lock);
+		max77705_limit_kick(chg);
 		break;
 	default:
 		err = -EINVAL;
@@ -462,6 +653,9 @@ static int max77705_property_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		return true;
 	default:
 		return false;
@@ -476,6 +670,8 @@ static const struct power_supply_desc max77705_charger_psy_desc = {
 	.num_properties = ARRAY_SIZE(max77705_charger_props),
 	.get_property = max77705_chg_get_property,
 	.set_property = max77705_set_property,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 };
 
 static void max77705_chgin_isr_work(struct work_struct *work)
@@ -632,6 +828,10 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 			return dev_err_probe(dev, PTR_ERR(chg->rfield[i]),
 					     "cannot allocate regmap field\n");
 	}
+
+	ret = max77705_limit_init(chg);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set up the charge limit\n");
 
 	pscfg.fwnode = dev_fwnode(dev);
 	pscfg.drv_data = chg;
