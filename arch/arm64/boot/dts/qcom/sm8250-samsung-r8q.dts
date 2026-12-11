@@ -47,11 +47,31 @@
 
 &gpu_zap_shader {
 	/*
-	 * Samsung-signed zap segments; the DT memory-region (gpu_mem
-	 * carveout) is IGNORED at runtime via msm.r8q_zap_dyn=1 -- loading
-	 * the zap at the carveout makes Samsung TZ hard-reset the SoC.
+	 * Samsung-signed zap segments, loaded into gpu_zap_mem below (with
+	 * msm.r8q_zap_dyn=0). Loading them at the gpu_mem carveout
+	 * (0x8681a000) makes Samsung TZ hard-reset the SoC.
 	 */
 	firmware-name = "qcom/sm8250/a650_zap.mbn";
+	memory-region = <&gpu_zap_mem>;
+};
+
+&{/reserved-memory} {
+	/*
+	 * TZ locks the zap shader's memory once it authenticates it, and a CPU
+	 * read of locked memory never completes: the core stops and does not
+	 * answer an NMI, and the phone dies of an RCU stall or a PS_HOLD reset.
+	 * The page must therefore have no CPU mapping at all, which only
+	 * no-map gives (r8q_zap_dyn's dma_alloc_coherent page stays in the
+	 * cached linear map, where prefetch and speculation reach it).
+	 * Allocated at boot in high DDR, the range where TZ accepted the zap,
+	 * so it can never collide with the KASLR-placed kernel image.
+	 */
+	gpu_zap_mem: gpu-zap-shader {
+		size = <0x0 0x100000>;
+		alignment = <0x0 0x100000>;
+		alloc-ranges = <0x1 0x0 0x1 0x0>;
+		no-map;
+	};
 };
 
 / {
