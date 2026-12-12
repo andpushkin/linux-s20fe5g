@@ -79,7 +79,17 @@
 		ramoops@9fa00000 {
 			compatible = "ramoops";
 			reg = <0x0 0x9fa00000 0x0 0x100000>;
-			record-size = <0x4000>;
+			/*
+			 * The reset after a panic flips some bits of this RAM (81
+			 * bytes of a 48K record in a test): without ECC the
+			 * compressed dmesg record no longer inflates and is dropped,
+			 * which looked like "the reset wipes RAM". The flips are 1->0
+			 * and grow with the time the reset takes (24 blocks beyond
+			 * 16-byte ECC after a real wedge). 48 ECC bytes per 128-byte
+			 * block correct 24 bad bytes in each block.
+			 */
+			ecc-size = <48>;
+			record-size = <0x8000>;
 			console-size = <0x40000>;
 			ftrace-size = <0x80000>;
 			pmsg-size = <0x20000>;
