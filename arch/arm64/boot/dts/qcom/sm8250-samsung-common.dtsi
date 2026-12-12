@@ -76,6 +76,18 @@
 			no-map;
 		};
 
+		/*
+		 * The RAM the UEFI firmware used below the 1 GB at 0xc0000000:
+		 * its DXE heap, page and pool allocations, the EFI runtime regions.
+		 * Once memory runs out and the allocator spills into it while the
+		 * UFS disk is busy, a core stops dead (swap storm: crash within
+		 * 5-150 s; with this range held: none in 15 min). Not no-map: the
+		 * EFI stub may load the kernel here.
+		 */
+		uefi_used_mem: memory@a0000000 {
+			reg = <0x0 0xa0000000 0x0 0x1bb00000>;
+		};
+
 		ramoops@9fa00000 {
 			compatible = "ramoops";
 			reg = <0x0 0x9fa00000 0x0 0x100000>;
