@@ -10,9 +10,13 @@
 	chassis-type = "handset";
 };
 
+/*
+ * s20fe: the audio DSP is not used on the server (no audio), and its 44 MiB carveout
+ * (adsp_mem, 0x89200000) goes to the compute DSP below.
+ */
 &adsp {
 	firmware-name = "qcom/sm8250/Samsung/r8q/adsp.mbn";
-	status = "okay";
+	status = "disabled";
 };
 
 /*
@@ -27,9 +31,59 @@
  * "error -22 setting up firmware" (qcom_scm_pas_init_image). Neither DSP is needed for
  * audio -- that is entirely the ADSP -- so both stay off to keep one variable at a time.
  */
+/*
+ * s20fe: the compute DSP (Hexagon 698, v66 with HVX), for FastRPC (/dev/fastrpc-cdsp).
+ *
+ * TrustZone authenticates Samsung's cdsp.mdt (qcom_scm_pas_init_image passes) but refuses
+ * the relocation into upstream's cdsp_mem at 0x87800000 (qcom_scm_pas_mem_setup -> -22,
+ * "error -22 setting up firmware"). That region lies inside 0x86e00000-0x891fffff, which
+ * the UEFI firmware reports as reserved. The image is relocatable and spans 20 MiB, so it
+ * loads into the adsp_mem carveout (0x89200000, 44 MiB) that the unused ADSP leaves free.
+ *
+ * Nothing loads it at boot (module autoloading is off); s20fe-cdsp.service starts it.
+ */
 &cdsp {
 	firmware-name = "qcom/sm8250/Samsung/r8q/cdsp.mbn";
-	status = "disabled";
+	memory-region = <&adsp_mem>;
+	status = "okay";
+};
+
+/*
+ * s20fe: the cDSP reaches FastRPC buffers IO-coherently (as on the stock Samsung kernel).
+ * Qualcomm's FastRPC userspace does no cache maintenance, so without dma-coherent the DSP
+ * reads stale data: shared-object loads on the DSP then fail at random ("mmap hdrs failed",
+ * hangs) instead of working every time.
+ */
+&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@1} {
+	dma-coherent;
+};
+
+&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@2} {
+	dma-coherent;
+};
+
+&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@3} {
+	dma-coherent;
+};
+
+&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@4} {
+	dma-coherent;
+};
+
+&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@5} {
+	dma-coherent;
+};
+
+&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@6} {
+	dma-coherent;
+};
+
+&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@7} {
+	dma-coherent;
+};
+
+&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@8} {
+	dma-coherent;
 };
 
 &slpi {
