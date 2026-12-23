@@ -25,6 +25,12 @@ properties:
   reg:
     maxItems: 1
 
+  maxim,battery-thermal-zone:
+    $ref: /schemas/types.yaml#/definitions/string
+    description:
+      Name of the thermal zone that measures the battery temperature. The
+      charge current and voltage are reduced or cut off by it.
+
 required:
   - compatible
   - reg

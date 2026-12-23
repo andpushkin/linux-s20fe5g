@@ -182,6 +182,17 @@ static const struct reg_field max77705_reg_field[MAX77705_N_REGMAP_FIELDS] = {
 	[MAX77705_VCHGIN]		= REG_FIELD(MAX77705_CHG_REG_CNFG_12,   3, 4),
 };
 
+/* UNKNOWN must be 0; COLD..HOT in order of temperature */
+enum max77705_temp_zone {
+	MAX77705_TEMP_UNKNOWN,
+	MAX77705_TEMP_COLD,
+	MAX77705_TEMP_CHILLY,
+	MAX77705_TEMP_COOL,
+	MAX77705_TEMP_NORMAL,
+	MAX77705_TEMP_WARM,
+	MAX77705_TEMP_HOT,
+};
+
 struct max77705_charger_data {
 	struct device			*dev;
 	struct regmap		*regmap;
@@ -198,6 +209,16 @@ struct max77705_charger_data {
 	bool			limiting;	/* charging held off by the limit */
 	bool			draining;	/* input limited to drain down to it */
 	unsigned int		saved_chgin_lim;
+	bool			inhibited;	/* by charge_behaviour */
+	int			charge_ua;	/* requested, before temperature limits */
+	int			float_uv;
+	/* battery temperature, all under limit_lock */
+	struct delayed_work	temp_work;
+	const char		*temp_zone_name;
+	enum max77705_temp_zone	temp_zone;
+	bool			has_temp;	/* the device tree names a thermal zone */
+	int			temp;		/* 0.1 degrees C, valid if !temp_err */
+	int			temp_err;
 };
 
 #endif /* __MAX77705_CHARGER_H */

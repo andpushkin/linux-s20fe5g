@@ -2,6 +2,7 @@
 
 /dts-v1/;
 
+#include <dt-bindings/iio/qcom,spmi-vadc.h>
 #include "sm8250-samsung-common.dtsi"
 
 / {
@@ -163,6 +164,28 @@
 		startup-delay-us = <1000>;
 	};
 
+	battery_therm: battery-therm {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8150l_adc ADC5_GPIO1_100K_PU>;
+		io-channel-names = "sensor-channel";
+	};
+
+	thermal-zones {
+		/* read by the MAX77705 charger driver, which acts on it */
+		battery-thermal {
+			thermal-sensors = <&battery_therm>;
+
+			trips {
+				battery-hot {
+					temperature = <50000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+	};
+
 	/*
 	 * EB-BG781ABY pack (4500 mAh typ). The MAX77705 charger driver only
 	 * consumes voltage-max-design (it programs that as the CV float target);
@@ -276,6 +299,7 @@
 		compatible = "maxim,max77705-charger";
 		reg = <0x69>;
 		monitored-battery = <&battery>;
+		maxim,battery-thermal-zone = "battery-thermal";
 		interrupt-parent = <&max77705>;
 		interrupts = <0>;
 	};
@@ -364,7 +388,47 @@
 	};
 };
 
+/*
+ * Thermistors (stock DT: battery-data-r8q-common.dtsi). The stock kernel takes the
+ * battery temperature from the one on GPIO5 (ADC input GPIO1), next to the wireless
+ * charging coil. The other two are for information (/sys/bus/iio).
+ */
+&pm8150l_adc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&batt_therm_default>;
+
+	channel@4d {
+		reg = <ADC5_AMUX_THM1_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		label = "usb_therm";
+	};
+
+	channel@4f {
+		reg = <ADC5_AMUX_THM3_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		label = "charger_therm";
+	};
+
+	channel@52 {
+		reg = <ADC5_GPIO1_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		label = "battery_therm";
+	};
+};
+
 &pm8150l_gpios {
+	batt_therm_default: batt-therm-default-state {
+		pins = "gpio5";
+		function = "normal";
+		bias-high-impedance;
+	};
+
 	max77705_int_default: max77705-int-default-state {
 		pins = "gpio11";
 		function = "normal";

@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 
 static const char *max77705_charger_model		= "max77705";
 static const char *max77705_charger_manufacturer	= "Maxim Integrated";
@@ -41,6 +42,7 @@ static enum power_supply_property max77705_charger_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+	POWER_SUPPLY_PROP_TEMP,
 };
 
 static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
@@ -425,8 +427,12 @@ MODULE_PARM_DESC(battery, "power_supply that reports the battery capacity");
 
 #define MAX77705_LIMIT_POLL	(60 * HZ)
 
+/* Every way to switch charging on comes through here: a temperature stop wins. */
 static int max77705_set_charging(struct max77705_charger_data *chg, bool on)
 {
+	if (chg->temp_zone == MAX77705_TEMP_COLD || chg->temp_zone == MAX77705_TEMP_HOT)
+		on = false;
+
 	return regmap_update_bits(chg->regmap, MAX77705_CHG_REG_CNFG_00,
 				  MAX77705_CHG_MASK | MAX77705_BUCK_MASK,
 				  (on ? MAX77705_CHG_MASK : 0) | MAX77705_BUCK_MASK);
@@ -530,6 +536,153 @@ static int max77705_limit_init(struct max77705_charger_data *chg)
 	return 0;
 }
 
+/*
+ * Battery temperature protection.
+ *
+ * The fuel gauge has no thermistor of its own on these boards (the vendor kernel
+ * writes the temperature into it). It comes from the thermal zone that the device
+ * tree names in maxim,battery-thermal-zone. That is a name and not a phandle to
+ * the sensor on purpose: fw_devlink would keep the charger from probing for as
+ * long as the sensor's driver is missing or failing, and the charge limit with it.
+ * The limits are the vendor's for the Galaxy S20 FE. Without the property nothing
+ * changes; with it, a sensor that cannot be read limits the charge current to 1 A.
+ */
+#define MAX77705_TEMP_POLL	(10 * HZ)
+#define MAX77705_TEMP_HYST	20		/* 0.1 degrees C */
+#define MAX77705_TEMP_MIN_VALID	(-300)		/* open thermistor */
+#define MAX77705_TEMP_MAX_VALID	1000		/* shorted thermistor */
+
+/* Upper edges of the zones COLD..WARM, in 0.1 degrees C */
+static const int max77705_temp_edges[] = { 0, 50, 150, 420, 500 };
+
+static const struct {
+	const char *name;
+	int max_ua;		/* charge current limit, 0 = no charging */
+	int max_uv;		/* charge voltage limit, 0 = no limit */
+} max77705_temp_zones[] = {
+	[MAX77705_TEMP_UNKNOWN]	= { "unknown",	1000000, 0 },
+	[MAX77705_TEMP_COLD]	= { "cold",	0, 0 },
+	[MAX77705_TEMP_CHILLY]	= { "chilly",	400000, 0 },
+	[MAX77705_TEMP_COOL]	= { "cool",	1000000, 0 },
+	[MAX77705_TEMP_NORMAL]	= { "normal",	MAX77705_CURRENT_CHG_MAX, 0 },
+	[MAX77705_TEMP_WARM]	= { "warm",	1550000, 4150000 },
+	[MAX77705_TEMP_HOT]	= { "hot",	0, 0 },
+};
+
+static enum max77705_temp_zone max77705_raw_temp_zone(int temp)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(max77705_temp_edges); i++)
+		if (temp < max77705_temp_edges[i])
+			break;
+
+	return MAX77705_TEMP_COLD + i;
+}
+
+/* A worse zone counts at once, a better one only after the hysteresis. */
+static enum max77705_temp_zone max77705_next_temp_zone(enum max77705_temp_zone cur, int temp)
+{
+	enum max77705_temp_zone new = max77705_raw_temp_zone(temp);
+
+	if (cur == MAX77705_TEMP_UNKNOWN)
+		return new;
+	if (cur < MAX77705_TEMP_NORMAL && new > cur && new <= MAX77705_TEMP_NORMAL)
+		return max(cur, max77705_raw_temp_zone(temp - MAX77705_TEMP_HYST));
+	if (cur > MAX77705_TEMP_NORMAL && new < cur && new >= MAX77705_TEMP_NORMAL)
+		return min(cur, max77705_raw_temp_zone(temp + MAX77705_TEMP_HYST));
+	return new;
+}
+
+/* Program the requested charge current and voltage, reduced by the temperature. */
+static int max77705_apply_charge_limits(struct max77705_charger_data *chg)
+{
+	int ua = chg->charge_ua, uv = chg->float_uv;
+	int max_ua = max77705_temp_zones[chg->temp_zone].max_ua;
+	int max_uv = max77705_temp_zones[chg->temp_zone].max_uv;
+	int ret;
+
+	if (chg->has_temp) {
+		if (max_ua)
+			ua = min(ua, max_ua);
+		if (max_uv)
+			uv = min(uv, max_uv);
+	}
+
+	ret = max77705_set_float_voltage(chg, uv);
+	if (ret)
+		return ret;
+
+	return max77705_set_integer(chg, MAX77705_CHG_CC_LIM, MAX77705_CURRENT_CHGIN_MIN,
+				    MAX77705_CURRENT_CHG_MAX, MAX77705_CURRENT_CHG_STEP, ua);
+}
+
+static int max77705_read_battery_temp(struct max77705_charger_data *chg, int *temp)
+{
+	struct thermal_zone_device *tz;
+	int mdeg, ret;
+
+	/* Looked up every time: the zone comes and goes with its sensor's driver. */
+	tz = thermal_zone_get_zone_by_name(chg->temp_zone_name);
+	if (IS_ERR(tz))
+		return PTR_ERR(tz);
+
+	ret = thermal_zone_get_temp(tz, &mdeg);
+	if (ret)
+		return ret;
+
+	*temp = mdeg / 100;
+	if (*temp < MAX77705_TEMP_MIN_VALID || *temp > MAX77705_TEMP_MAX_VALID)
+		return -ERANGE;
+	return 0;
+}
+
+static void max77705_temp_work(struct work_struct *work)
+{
+	struct max77705_charger_data *chg =
+		container_of(to_delayed_work(work), struct max77705_charger_data, temp_work);
+	enum max77705_temp_zone old, new = MAX77705_TEMP_UNKNOWN;
+	int temp = 0, ret;
+
+	ret = max77705_read_battery_temp(chg, &temp);
+
+	mutex_lock(&chg->limit_lock);
+	old = chg->temp_zone;
+	if (!ret)
+		new = max77705_next_temp_zone(old, temp);
+	else if (old == MAX77705_TEMP_COLD || old == MAX77705_TEMP_HOT)
+		new = old;		/* do not start charging again blindly */
+
+	if (ret != chg->temp_err && ret)
+		dev_warn(chg->dev, "battery temperature not available: %d\n", ret);
+	chg->temp_err = ret;
+	chg->temp = temp;
+
+	if (new != old) {
+		if (new == MAX77705_TEMP_UNKNOWN)
+			dev_warn(chg->dev, "battery temperature unknown: charge current limited\n");
+		else if (old != MAX77705_TEMP_UNKNOWN || new != MAX77705_TEMP_NORMAL)
+			dev_info(chg->dev, "battery temperature %d.%d C: %s -> %s\n",
+				 temp / 10, abs(temp % 10), max77705_temp_zones[old].name,
+				 max77705_temp_zones[new].name);
+		chg->temp_zone = new;
+	}
+
+	/* Re-asserted every poll, so one failed i2c write cannot leave it wrong. */
+	max77705_apply_charge_limits(chg);
+	if (new == MAX77705_TEMP_COLD || new == MAX77705_TEMP_HOT)
+		max77705_set_charging(chg, false);
+	else if ((old == MAX77705_TEMP_COLD || old == MAX77705_TEMP_HOT) &&
+		 !chg->limiting && !chg->inhibited)
+		max77705_set_charging(chg, true);
+	mutex_unlock(&chg->limit_lock);
+
+	if (new != old)
+		power_supply_changed(chg->psy_chg);
+
+	queue_delayed_work(system_percpu_wq, &chg->temp_work, MAX77705_TEMP_POLL);
+}
+
 static int max77705_get_charge_behaviour(struct max77705_charger_data *chg, int *val)
 {
 	unsigned int mode;
@@ -575,6 +728,11 @@ static int max77705_chg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		val->intval = chg->end_thr;
 		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		if (!chg->has_temp || chg->temp_err)
+			return -ENODATA;
+		val->intval = chg->temp;
+		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		val->intval = chg->bat_info->voltage_max_design_uv;
 		break;
@@ -599,11 +757,11 @@ static int max77705_set_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
-					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHG_MAX,
-					   MAX77705_CURRENT_CHG_STEP,
-					   val->intval);
+		mutex_lock(&chg->limit_lock);
+		chg->charge_ua = clamp_val(val->intval, MAX77705_CURRENT_CHGIN_MIN,
+					   MAX77705_CURRENT_CHG_MAX);
+		err = max77705_apply_charge_limits(chg);
+		mutex_unlock(&chg->limit_lock);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		mutex_lock(&chg->limit_lock);
@@ -616,12 +774,13 @@ static int max77705_set_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		/* manual override; an active charge limit takes over at its next check */
-		if (val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)
-			err = max77705_set_charging(chg, true);
-		else if (val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
-			err = max77705_set_charging(chg, false);
-		else
-			err = -EINVAL;
+		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+			return -EINVAL;
+		mutex_lock(&chg->limit_lock);
+		chg->inhibited = val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		err = max77705_set_charging(chg, !chg->inhibited);
+		mutex_unlock(&chg->limit_lock);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 		if (val->intval < 0 || val->intval > 100)
@@ -758,10 +917,18 @@ static int max77705_charger_initialize(struct max77705_charger_data *chg)
 	/* MINVSYS 3.6V(default) */
 	if (info->voltage_max_design_uv < 0) {
 		dev_warn(chg->dev, "missing battery:voltage-max-design-microvolt\n");
-		max77705_set_float_voltage(chg, 4200000);
+		chg->float_uv = 4200000;
 	} else {
-		max77705_set_float_voltage(chg, info->voltage_max_design_uv);
+		chg->float_uv = info->voltage_max_design_uv;
 	}
+	err = max77705_get_charge_current(chg, &chg->charge_ua);
+	if (err)
+		goto err;
+	mutex_lock(&chg->limit_lock);
+	err = max77705_apply_charge_limits(chg);
+	mutex_unlock(&chg->limit_lock);
+	if (err)
+		goto err;
 
 	err = regmap_field_write(chg->rfield[MAX77705_VCHGIN], MAX77705_VCHGIN_4_5);
 	if (err)
@@ -834,6 +1001,10 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 					     "cannot allocate regmap field\n");
 	}
 
+	chg->has_temp = !device_property_read_string(dev, "maxim,battery-thermal-zone",
+						     &chg->temp_zone_name);
+	chg->temp_err = -ENODATA;
+
 	ret = max77705_limit_init(chg);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to set up the charge limit\n");
@@ -881,7 +1052,19 @@ static int max77705_charger_probe(struct i2c_client *i2c)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to enable charge\n");
 
-	return devm_add_action_or_reset(dev, max77705_charger_disable, chg);
+	ret = devm_add_action_or_reset(dev, max77705_charger_disable, chg);
+	if (ret)
+		return ret;
+
+	if (chg->has_temp) {
+		/* Registered last, so it is stopped first. */
+		ret = devm_delayed_work_autocancel(dev, &chg->temp_work, max77705_temp_work);
+		if (ret)
+			return ret;
+		queue_delayed_work(system_percpu_wq, &chg->temp_work, 0);
+	}
+
+	return 0;
 }
 
 static const struct of_device_id max77705_charger_of_match[] = {
@@ -902,3 +1085,5 @@ module_i2c_driver(max77705_charger_driver);
 MODULE_AUTHOR("Dzmitry Sankouski <dsankouski@gmail.com>");
 MODULE_DESCRIPTION("Maxim MAX77705 charger driver");
 MODULE_LICENSE("GPL");
+/* the battery thermistor on the Galaxy S20 FE; optional */
+MODULE_SOFTDEP("pre: qcom-spmi-adc5 thermal-generic-adc");
