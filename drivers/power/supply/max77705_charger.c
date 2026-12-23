@@ -60,6 +60,10 @@ static irqreturn_t max77705_aicl_irq(int irq, void *irq_drv_data)
 		if (err < 0)
 			return IRQ_HANDLED;
 
+		/* 0..3 all mean 100 mA; below 0 the field would wrap to the maximum */
+		if (regval <= MAX77705_CHGIN_LIM_MIN_REG)
+			return IRQ_HANDLED;
+
 		regval--;
 
 		err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], regval);
@@ -149,6 +153,13 @@ static int max77705_set_integer(struct max77705_charger_data *chg, enum max77705
 	regval = clamp_val(val, clamp_min, clamp_max) / div;
 
 	return regmap_field_write(chg->rfield[fidx], regval);
+}
+
+/* CHGIN_LIM counts from one step: 0x03 = 100 mA, 0x7f = 3.2 A */
+static unsigned int max77705_input_current_to_reg(int ua)
+{
+	return clamp_val(ua, MAX77705_CURRENT_CHGIN_MIN, MAX77705_CURRENT_CHGIN_MAX) /
+	       MAX77705_CURRENT_CHGIN_STEP - 1;
 }
 
 static int max77705_check_battery(struct max77705_charger_data *chg, int *val)
@@ -425,9 +436,8 @@ static void max77705_drain(struct max77705_charger_data *chg, bool on)
 {
 	if (on && !chg->draining) {
 		regmap_field_read(chg->rfield[MAX77705_CHG_CHGIN_LIM], &chg->saved_chgin_lim);
-		max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
-				     MAX77705_CURRENT_CHGIN_MIN, MAX77705_CURRENT_CHGIN_MAX,
-				     MAX77705_CURRENT_CHGIN_STEP, MAX77705_CURRENT_CHGIN_MIN);
+		regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM],
+				   MAX77705_CHGIN_LIM_MIN_REG);
 		chg->draining = true;
 	} else if (!on && chg->draining) {
 		regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM], chg->saved_chgin_lim);
@@ -591,22 +601,17 @@ static int max77705_set_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		err = max77705_set_integer(chg, MAX77705_CHG_CC_LIM,
 					   MAX77705_CURRENT_CHGIN_MIN,
-					   MAX77705_CURRENT_CHGIN_MAX,
+					   MAX77705_CURRENT_CHG_MAX,
 					   MAX77705_CURRENT_CHG_STEP,
 					   val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		mutex_lock(&chg->limit_lock);
 		if (chg->draining)	/* applied when draining ends */
-			chg->saved_chgin_lim = clamp_val(val->intval, MAX77705_CURRENT_CHGIN_MIN,
-							 MAX77705_CURRENT_CHGIN_MAX) /
-					       MAX77705_CURRENT_CHGIN_STEP;
+			chg->saved_chgin_lim = max77705_input_current_to_reg(val->intval);
 		else
-			err = max77705_set_integer(chg, MAX77705_CHG_CHGIN_LIM,
-						   MAX77705_CURRENT_CHGIN_MIN,
-						   MAX77705_CURRENT_CHGIN_MAX,
-						   MAX77705_CURRENT_CHGIN_STEP,
-						   val->intval);
+			err = regmap_field_write(chg->rfield[MAX77705_CHG_CHGIN_LIM],
+						 max77705_input_current_to_reg(val->intval));
 		mutex_unlock(&chg->limit_lock);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
