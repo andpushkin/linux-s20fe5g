@@ -14,7 +14,9 @@
  *    reboot, so the USB peripheral is invisible to the host until the cable
  *    is replugged;
  *  - report the BC1.2 charger type the block detects on every attach, and
- *    set the charger's input current limit to match it.
+ *    set the charger's input current limit to match it;
+ *  - ask a wall charger for 9 V, with Samsung's AFC or else Qualcomm's QC 2.0
+ *    (off by default: hv_charging=1). USB PD is not used yet.
  *
  * Register and opcode layout from Samsung's downstream drivers
  * (drivers/ccic/max77705_usbc.c, drivers/muic/max77705-muic.c).
@@ -67,8 +69,16 @@
 #define UIC_INT_CHGTYP		BIT(1)
 #define UIC_INT_UIDADC		BIT(0)
 #define UIC_INT_USED		(UIC_INT_APCMDRES | UIC_INT_SYSMSG | \
-				 UIC_INT_VBUSDET | UIC_INT_DCDTMO | \
-				 UIC_INT_CHGTYP)
+				 UIC_INT_VBUSDET | UIC_INT_VBADC | \
+				 UIC_INT_DCDTMO | UIC_INT_CHGTYP)
+
+/* STATUS1: VBUS as measured by the block, in 1 V bins */
+#define STATUS1_VBADC		GENMASK(7, 4)
+#define VBADC_7V5		5	/* 7.5 .. 8.5 V */
+#define VBADC_10V5		8	/* 10.5 .. 11.5 V */
+
+/* PD_STATUS1 */
+#define PD_STATUS1_PSRDY	BIT(4)	/* USB PD contract in place */
 
 /* BC_STATUS */
 #define BC_STATUS_VBUSDET	BIT(7)
@@ -79,6 +89,29 @@
 /* Opcodes */
 #define OPCODE_CTRL1_R		0x05
 #define OPCODE_CTRL1_W		0x06
+#define OPCODE_AFC		0x21
+#define OPCODE_QC2		0x22
+
+/* AFC request byte: voltage [7:4] in V above 5, current [3:0] in 150 mA above 750 mA */
+#define AFC_5V			0x08
+#define AFC_9V_1A65		0x46
+#define AFC_VOLTAGE		GENMASK(7, 4)
+#define AFC_REPLY_LEN		10	/* result, VBADC, 8 bytes the charger offers */
+
+/* QC 2.0 request byte: D+ / D- drive */
+#define QC2_5V			0x04
+#define QC2_9V			0x09
+#define QC2_REPLY_LEN		2	/* result, VBADC */
+
+/* First reply byte of both */
+#define HV_RES_OK		0
+#define HV_RES_NO_CHGIN		1
+#define HV_RES_NOT_HVDCP	2
+#define HV_RES_NOT_DCP		3
+#define HV_RES_MPING_NACK	4	/* AFC only: no answer, try QC 2.0 */
+#define HV_RES_BAD_TX		5	/* AFC only: not one of the offered modes */
+#define HV_RES_CC_SHORT		8
+#define HV_RES_NOT_RP56K	11
 
 /* CTRL1: COMN1SW [2:0], COMP2SW [5:3]; 1 = USB (AP), 7 = open */
 #define CTRL1_COMN1SW		GENMASK(2, 0)
@@ -89,6 +122,14 @@
 				 FIELD_PREP(CTRL1_COMP2SW, CTRL1_SW_USB))
 
 #define USBC_CMD_TIMEOUT_MS	500
+#define USBC_HV_TIMEOUT_MS	3000
+
+#define HV_START_DELAY_MS	500	/* the vendor's wait for HVDCP detection */
+#define HV_TEMP_RETRY_MS	10000
+#define HV_TEMP_RETRIES		6
+#define HV_TRIES		3
+#define HV_NEGOTIATE_UA		500000	/* while VBUS is being changed */
+#define HV_9V_UA		1650000	/* the vendor's limit at 9 V */
 
 #define CHGTYP_NONE		0
 #define CHGTYP_SDP		1
@@ -106,6 +147,11 @@ static unsigned int sdp_ua = 500000;
 module_param(sdp_ua, uint, 0644);
 MODULE_PARM_DESC(sdp_ua,
 		 "Input current limit for a standard USB host port, in uA (default 500000)");
+
+static bool hv_charging;
+module_param(hv_charging, bool, 0644);
+MODULE_PARM_DESC(hv_charging,
+		 "Ask wall chargers for 9 V (AFC, QC 2.0) at the next plug-in (default off)");
 
 static char *charger_name = "max77705-charger";
 module_param(charger_name, charp, 0444);
@@ -128,10 +174,14 @@ struct max77705_usbc {
 	struct mutex cmd_lock;		/* one mailbox command at a time */
 	struct completion cmd_done;
 	struct work_struct attach_work;
+	struct delayed_work hv_work;
+	struct mutex state_lock;	/* everything below; attach vs. 9 V request */
 
 	u8 bc_status;			/* last BC_STATUS reported */
 	bool bc_valid;
 	int ilim_ua;			/* last input limit applied, 0 = none */
+	bool hv_done;			/* 9 V was asked for since the plug-in */
+	int hv_waits;			/* times the temperature was not there */
 };
 
 static const struct regmap_config max77705_usbc_regmap_config = {
@@ -143,10 +193,13 @@ static const struct regmap_config max77705_usbc_regmap_config = {
 
 /*
  * Run one mailbox command. @wdata/@wlen is the payload after the opcode;
- * @rdata/@rlen receives the reply after its opcode echo byte.
+ * @rdata/@rlen receives the reply after its opcode echo byte. With @strict a
+ * missing completion interrupt is an error: the reply in the mailbox could be
+ * the one to an earlier command.
  */
-static int max77705_usbc_cmd(struct max77705_usbc *usbc, u8 opcode,
-			     const u8 *wdata, size_t wlen, u8 *rdata, size_t rlen)
+static int __max77705_usbc_cmd(struct max77705_usbc *usbc, u8 opcode,
+			       const u8 *wdata, size_t wlen, u8 *rdata, size_t rlen,
+			       unsigned int timeout_ms, bool strict)
 {
 	u8 buf[USBC_OPCODE_DATA_LEN + 1];
 	int ret;
@@ -168,10 +221,14 @@ static int max77705_usbc_cmd(struct max77705_usbc *usbc, u8 opcode,
 		goto out;
 
 	if (!wait_for_completion_timeout(&usbc->cmd_done,
-					 msecs_to_jiffies(USBC_CMD_TIMEOUT_MS))) {
+					 msecs_to_jiffies(timeout_ms))) {
 		/* The command still runs; only the completion IRQ is missing. */
 		dev_warn(usbc->dev, "opcode 0x%02x: no APCmdRes interrupt\n",
 			 opcode);
+		if (strict) {
+			ret = -ETIMEDOUT;
+			goto out;
+		}
 	}
 
 	if (rlen) {
@@ -190,6 +247,13 @@ static int max77705_usbc_cmd(struct max77705_usbc *usbc, u8 opcode,
 out:
 	mutex_unlock(&usbc->cmd_lock);
 	return ret;
+}
+
+static int max77705_usbc_cmd(struct max77705_usbc *usbc, u8 opcode,
+			     const u8 *wdata, size_t wlen, u8 *rdata, size_t rlen)
+{
+	return __max77705_usbc_cmd(usbc, opcode, wdata, wlen, rdata, rlen,
+				   USBC_CMD_TIMEOUT_MS, false);
 }
 
 static int max77705_usbc_read_ctrl1(struct max77705_usbc *usbc, u8 *val)
@@ -283,6 +347,157 @@ static void max77705_usbc_set_input_limit(struct max77705_usbc *usbc, int ua)
 	dev_info(usbc->dev, "input current limit %d mA\n", ua / 1000);
 }
 
+/* VBUS as a VBADC bin, 0 if it cannot be read */
+static unsigned int max77705_usbc_vbadc(struct max77705_usbc *usbc)
+{
+	unsigned int val;
+
+	if (regmap_read(usbc->regmap, USBC_REG_STATUS1, &val))
+		return 0;
+	return FIELD_GET(STATUS1_VBADC, val);
+}
+
+/* The input limit follows the voltage that is there, not the one asked for. */
+static void max77705_usbc_update_input_limit(struct max77705_usbc *usbc, unsigned int bc)
+{
+	int ua = max77705_usbc_port_ua(bc);
+
+	if ((bc & BC_STATUS_VBUSDET) && max77705_usbc_vbadc(usbc) >= VBADC_7V5)
+		ua = min(ua, HV_9V_UA);
+	max77705_usbc_set_input_limit(usbc, ua);
+}
+
+/*
+ * 9 V only with a charger driver that watches the battery temperature.
+ * -ENODATA/-EAGAIN: no reading (yet).
+ */
+static int max77705_usbc_temp_ok(void)
+{
+	union power_supply_propval val;
+	struct power_supply *psy;
+	int ret;
+
+	psy = power_supply_get_by_name(charger_name);
+	if (!psy)
+		return -EAGAIN;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP, &val);
+	power_supply_put(psy);
+	return ret;
+}
+
+/* One AFC or QC 2.0 request. Returns the block's result code or an error. */
+static int max77705_usbc_hv_request(struct max77705_usbc *usbc, u8 opcode, u8 req,
+				    u8 *reply)
+{
+	size_t len = opcode == OPCODE_AFC ? AFC_REPLY_LEN : QC2_REPLY_LEN;
+	int ret;
+
+	memset(reply, 0, AFC_REPLY_LEN);
+	ret = __max77705_usbc_cmd(usbc, opcode, &req, 1, reply, len,
+				  USBC_HV_TIMEOUT_MS, true);
+	if (ret)
+		return ret;
+
+	dev_dbg(usbc->dev, "%s 0x%02x: result %u, VBADC %u, offers %*ph\n",
+		opcode == OPCODE_AFC ? "AFC" : "QC2", req, reply[0], reply[1],
+		(int)len - 2, &reply[2]);
+	return reply[0];
+}
+
+/* The charger's own 9 V mode, for one that does not know the 1.65 A one */
+static u8 max77705_usbc_afc_pick_9v(const u8 *reply)
+{
+	int i;
+
+	for (i = 2; i < AFC_REPLY_LEN && reply[i]; i++)
+		if ((reply[i] & AFC_VOLTAGE) == (AFC_9V_1A65 & AFC_VOLTAGE))
+			return reply[i];
+	return 0;
+}
+
+static bool max77705_usbc_is_plain_dcp(struct max77705_usbc *usbc, unsigned int *bc)
+{
+	unsigned int pd;
+
+	if (regmap_read(usbc->regmap, USBC_REG_BC_STATUS, bc) ||
+	    regmap_read(usbc->regmap, USBC_REG_PD_STATUS1, &pd))
+		return false;
+
+	return (*bc & BC_STATUS_VBUSDET) &&
+	       FIELD_GET(BC_STATUS_CHGTYP, *bc) == CHGTYP_DCP &&
+	       !(pd & PD_STATUS1_PSRDY);
+}
+
+static void max77705_usbc_hv_work(struct work_struct *work)
+{
+	struct max77705_usbc *usbc =
+		container_of(to_delayed_work(work), struct max77705_usbc, hv_work);
+	u8 opcode = OPCODE_AFC, req = AFC_9V_1A65, reply[AFC_REPLY_LEN], pick;
+	unsigned int bc, vbadc;
+	int ret, try;
+
+	mutex_lock(&usbc->state_lock);
+
+	if (!hv_charging || usbc->hv_done || !max77705_usbc_is_plain_dcp(usbc, &bc) ||
+	    max77705_usbc_vbadc(usbc) >= VBADC_7V5)
+		goto unlock;
+
+	ret = max77705_usbc_temp_ok();
+	if (ret) {
+		if (usbc->hv_waits++ < HV_TEMP_RETRIES)
+			schedule_delayed_work(&usbc->hv_work,
+					      msecs_to_jiffies(HV_TEMP_RETRY_MS));
+		else
+			dev_warn(usbc->dev,
+				 "no battery temperature (%d), staying at 5 V\n", ret);
+		goto unlock;
+	}
+
+	usbc->hv_done = true;
+	max77705_usbc_set_input_limit(usbc, HV_NEGOTIATE_UA);
+
+	for (try = 0; try < HV_TRIES; try++) {
+		ret = max77705_usbc_hv_request(usbc, opcode, req, reply);
+
+		if (ret == HV_RES_MPING_NACK && opcode == OPCODE_AFC) {
+			opcode = OPCODE_QC2;
+			req = QC2_9V;
+			try = -1;	/* full number of tries for QC 2.0 */
+			continue;
+		}
+		if (ret == HV_RES_BAD_TX && opcode == OPCODE_AFC) {
+			pick = max77705_usbc_afc_pick_9v(reply);
+			if (!pick)
+				break;
+			req = pick;
+			continue;
+		}
+		/* success, the charger is gone, not a 9 V charger, or a shorted cable */
+		if (ret == HV_RES_OK || ret == HV_RES_NO_CHGIN ||
+		    ret == HV_RES_NOT_HVDCP || ret == HV_RES_NOT_DCP ||
+		    (ret >= HV_RES_CC_SHORT && ret <= HV_RES_NOT_RP56K))
+			break;
+	}
+
+	vbadc = max77705_usbc_vbadc(usbc);
+	if (vbadc >= VBADC_10V5) {
+		dev_err(usbc->dev, "VBUS above 10.5 V, going back to 5 V\n");
+		max77705_usbc_hv_request(usbc, opcode,
+					 opcode == OPCODE_AFC ? AFC_5V : QC2_5V, reply);
+	} else if (vbadc >= VBADC_7V5) {
+		dev_info(usbc->dev, "charger switched to 9 V (%s)\n",
+			 opcode == OPCODE_AFC ? "AFC" : "QC 2.0");
+	} else {
+		dev_info(usbc->dev, "charger stays at 5 V (%s result %d)\n",
+			 opcode == OPCODE_AFC ? "AFC" : "QC 2.0", ret);
+	}
+
+	if (!regmap_read(usbc->regmap, USBC_REG_BC_STATUS, &bc))
+		max77705_usbc_update_input_limit(usbc, bc);
+unlock:
+	mutex_unlock(&usbc->state_lock);
+}
+
 static void max77705_usbc_attach_work(struct work_struct *work)
 {
 	struct max77705_usbc *usbc =
@@ -290,6 +505,8 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 	unsigned int bc;
 	u8 chgtyp, prchgtyp;
 	int ret;
+
+	guard(mutex)(&usbc->state_lock);
 
 	ret = regmap_read(usbc->regmap, USBC_REG_BC_STATUS, &bc);
 	if (ret) {
@@ -320,7 +537,17 @@ static void max77705_usbc_attach_work(struct work_struct *work)
 	 * each new attach and expects the AP to route it, as Samsung's
 	 * com_to_usb_ap() does.
 	 */
-	max77705_usbc_set_input_limit(usbc, max77705_usbc_port_ua(bc));
+	max77705_usbc_update_input_limit(usbc, bc);
+
+	if (!(bc & BC_STATUS_VBUSDET)) {
+		usbc->hv_done = false;
+		usbc->hv_waits = 0;
+		cancel_delayed_work(&usbc->hv_work);
+	} else if (hv_charging && !usbc->hv_done && chgtyp == CHGTYP_DCP) {
+		/* no-op if it is already pending */
+		schedule_delayed_work(&usbc->hv_work,
+				      msecs_to_jiffies(HV_START_DELAY_MS));
+	}
 
 	if ((bc & BC_STATUS_VBUSDET) &&
 	    (chgtyp == CHGTYP_SDP || chgtyp == CHGTYP_CDP ||
@@ -352,8 +579,8 @@ static irqreturn_t max77705_usbc_irq(int irq, void *data)
 	if (ints[0] & UIC_INT_APCMDRES)
 		complete(&usbc->cmd_done);
 
-	if (ints[0] & (UIC_INT_SYSMSG | UIC_INT_VBUSDET | UIC_INT_DCDTMO |
-		       UIC_INT_CHGTYP))
+	if (ints[0] & (UIC_INT_SYSMSG | UIC_INT_VBUSDET | UIC_INT_VBADC |
+		       UIC_INT_DCDTMO | UIC_INT_CHGTYP))
 		schedule_work(&usbc->attach_work);
 
 	return IRQ_HANDLED;
@@ -363,7 +590,8 @@ static void max77705_usbc_cancel_work(void *data)
 {
 	struct max77705_usbc *usbc = data;
 
-	cancel_work_sync(&usbc->attach_work);
+	cancel_work_sync(&usbc->attach_work);	/* it queues hv_work */
+	cancel_delayed_work_sync(&usbc->hv_work);
 }
 
 static int max77705_usbc_probe(struct i2c_client *client)
@@ -381,7 +609,9 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	usbc->dev = dev;
 	mutex_init(&usbc->cmd_lock);
 	init_completion(&usbc->cmd_done);
+	mutex_init(&usbc->state_lock);
 	INIT_WORK(&usbc->attach_work, max77705_usbc_attach_work);
+	INIT_DELAYED_WORK(&usbc->hv_work, max77705_usbc_hv_work);
 	i2c_set_clientdata(client, usbc);
 
 	/* Registered before the IRQ, so it runs after the IRQ is freed. */
