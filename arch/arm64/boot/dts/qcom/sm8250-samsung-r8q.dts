@@ -199,7 +199,7 @@
 		over-voltage-threshold-microvolt = <4500000>;
 		charge-full-design-microamp-hours = <4500000>;
 		constant-charge-voltage-max-microvolt = <4350000>;
-		constant-charge-current-max-microamp = <1500000>;
+		constant-charge-current-max-microamp = <3150000>; /* stock, with a 9 V charger */
 	};
 };
 
